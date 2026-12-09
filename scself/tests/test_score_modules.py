@@ -7,10 +7,12 @@ import unittest
 import numpy as np
 import scipy.sparse as sps
 import anndata as ad
+import pandas as pd
 import numpy.testing as npt
 from scself.scaling import TruncMinMaxScaler
 from scself._modules.score_modules import (
     score_all_modules,
+    score_all_submodules,
     module_score,
     regress_out_to_residuals
 )
@@ -210,3 +212,261 @@ class TestModuleScoring(unittest.TestCase):
         result = score_all_modules(self.adata.copy(), modules=['nonexistent']) 
 
         self.assertTrue(np.all(np.isnan(result.obsm['gene_module_score'])))
+
+
+class TestRegressOut(unittest.TestCase):
+
+    @classmethod
+    def setUpClass(cls):
+        rng = np.random.default_rng(10)
+        cls.n_obs = 200
+        cls.n_vars = 30
+
+        # Expression scales with a per-cell depth factor so that
+        # module scores are strongly correlated with depth
+        cls.depth = rng.uniform(0.5, 2.0, cls.n_obs)
+        cls.X = rng.poisson(
+            10 * cls.depth[:, None],
+            (cls.n_obs, cls.n_vars)
+        ).astype(float)
+
+        cls.modules = np.repeat(['A', 'B', 'C'], cls.n_vars // 3)
+
+        cls.adata = ad.AnnData(
+            X=cls.X,
+            var=pd.DataFrame(
+                {'gene_module': cls.modules},
+                index=[f'g{i}' for i in range(cls.n_vars)]
+            ),
+            obs=pd.DataFrame(
+                {'depth': cls.depth},
+                index=[f'c{i}' for i in range(cls.n_obs)]
+            )
+        )
+
+    def _scores(self, adata=None, **kwargs):
+        if adata is None:
+            adata = self.adata.copy()
+        return score_all_modules(adata, **kwargs).obsm['gene_module_score']
+
+    def test_residuals_known_line(self):
+        x = np.arange(10, dtype=float)
+        noise = np.array([1, -1, 1, -1, 1, -1, 1, -1, 1, -1], dtype=float)
+        y = 3 * x + 2 + noise
+
+        resids = regress_out_to_residuals(x, y)
+
+        self.assertEqual(resids.shape, (10, 1))
+        npt.assert_allclose(resids.sum(), 0, atol=1e-10)
+        npt.assert_allclose(np.dot(resids.ravel(), x), 0, atol=1e-10)
+
+    def test_residuals_exact_fit(self):
+        x = np.linspace(-1, 1, 20)
+        resids = regress_out_to_residuals(x, 5 * x - 3)
+        npt.assert_allclose(resids, 0, atol=1e-12)
+
+    def test_residuals_matches_lstsq(self):
+        rng = np.random.default_rng(0)
+        x = rng.normal(size=50)
+        y = rng.normal(size=50) + x
+
+        design = np.column_stack([np.ones_like(x), x])
+        beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+
+        npt.assert_allclose(
+            regress_out_to_residuals(x, y).ravel(),
+            y - design @ beta
+        )
+
+    def test_residuals_accepts_column_vectors_and_pandas(self):
+        x = np.arange(10, dtype=float)
+        y = x ** 2
+        expected = regress_out_to_residuals(x, y)
+
+        npt.assert_allclose(
+            regress_out_to_residuals(x.reshape(-1, 1), y.reshape(-1, 1)),
+            expected
+        )
+        npt.assert_allclose(
+            regress_out_to_residuals(pd.Series(x), y),
+            expected
+        )
+        npt.assert_allclose(
+            regress_out_to_residuals(list(x), y),
+            expected
+        )
+
+    def test_residuals_nonfinite_excluded(self):
+        x = np.arange(10, dtype=float)
+        y = 2 * x + np.array([1, -1] * 5, dtype=float)
+
+        x_nan = x.copy()
+        x_nan[3] = np.nan
+        y_nan = y.copy()
+        y_nan[7] = np.nan
+
+        resids = regress_out_to_residuals(x_nan, y_nan).ravel()
+        keep = np.ones(10, dtype=bool)
+        keep[[3, 7]] = False
+
+        self.assertTrue(np.all(np.isnan(resids[~keep])))
+        npt.assert_allclose(
+            resids[keep],
+            regress_out_to_residuals(x[keep], y[keep]).ravel()
+        )
+
+    def test_residuals_all_nan_scores(self):
+        resids = regress_out_to_residuals(
+            np.arange(10, dtype=float),
+            np.full(10, np.nan)
+        )
+        self.assertEqual(resids.shape, (10, 1))
+        self.assertTrue(np.all(np.isnan(resids)))
+
+    def test_residuals_length_mismatch(self):
+        with self.assertRaises(ValueError):
+            regress_out_to_residuals(np.arange(5), np.arange(6))
+
+    def test_scores_uncorrelated_with_predictor(self):
+        raw = self._scores()
+        regressed = self._scores(regress_out_variable=self.depth)
+
+        for i in range(raw.shape[1]):
+            self.assertGreater(np.corrcoef(raw[:, i], self.depth)[0, 1], 0.5)
+            # Not exactly zero because the scaler clips at quantiles
+            npt.assert_allclose(
+                np.corrcoef(regressed[:, i], self.depth)[0, 1],
+                0,
+                atol=0.01
+            )
+
+    def test_scores_are_rescaled_residuals(self):
+        regressed = self._scores(regress_out_variable=self.depth)
+
+        for i, mod in enumerate(['A', 'B', 'C']):
+            raw = module_score(
+                self.adata,
+                self.adata.var_names[self.modules == mod]
+            )
+            expected = TruncMinMaxScaler().fit_transform(
+                regress_out_to_residuals(self.depth, raw)
+            ).ravel()
+            npt.assert_allclose(regressed[:, i], expected)
+
+        self.assertTrue(np.all(regressed >= 0))
+        self.assertTrue(np.all(regressed <= 1))
+
+    def test_predictor_types(self):
+        expected = self._scores(regress_out_variable=self.depth)
+
+        for predictor in (
+            self.adata.obs['depth'],
+            self.depth.tolist(),
+            self.depth.reshape(-1, 1)
+        ):
+            npt.assert_allclose(
+                self._scores(regress_out_variable=predictor),
+                expected
+            )
+
+    def test_obs_mask(self):
+        mask = np.zeros(self.n_obs, dtype=bool)
+        mask[::3] = True
+
+        for predictor in (self.depth, self.adata.obs['depth']):
+            scores = self._scores(
+                obs_mask=mask,
+                regress_out_variable=predictor
+            )
+
+            self.assertTrue(np.all(np.isnan(scores[~mask])))
+            self.assertFalse(np.any(np.isnan(scores[mask])))
+
+            # Regression should be fit on only the masked observations
+            subset = self._scores(
+                adata=self.adata[mask].copy(),
+                regress_out_variable=self.depth[mask]
+            )
+            npt.assert_allclose(scores[mask], subset)
+
+    def test_no_scaler(self):
+        scores = self._scores(scaler=None, regress_out_variable=self.depth)
+
+        for i, mod in enumerate(['A', 'B', 'C']):
+            raw = module_score(
+                self.adata,
+                self.adata.var_names[self.modules == mod],
+                scaler=None
+            )
+            npt.assert_allclose(
+                scores[:, i],
+                regress_out_to_residuals(self.depth, raw).ravel()
+            )
+            npt.assert_allclose(
+                np.corrcoef(scores[:, i], self.depth)[0, 1],
+                0,
+                atol=1e-10
+            )
+
+    def test_uninstantiated_scaler(self):
+        npt.assert_allclose(
+            self._scores(
+                scaler=TruncMinMaxScaler,
+                regress_out_variable=self.depth
+            ),
+            self._scores(regress_out_variable=self.depth)
+        )
+
+    def test_empty_module(self):
+        scores = self._scores(
+            modules=['A', 'Z'],
+            regress_out_variable=self.depth
+        )
+        self.assertFalse(np.any(np.isnan(scores[:, 0])))
+        self.assertTrue(np.all(np.isnan(scores[:, 1])))
+
+    def test_nan_predictor(self):
+        depth = self.depth.copy()
+        depth[0] = np.nan
+
+        scores = self._scores(regress_out_variable=depth)
+
+        self.assertTrue(np.all(np.isnan(scores[0])))
+        self.assertFalse(np.any(np.isnan(scores[1:])))
+
+    def test_constant_predictor(self):
+        with self.assertRaises(ValueError):
+            self._scores(regress_out_variable=np.ones(self.n_obs))
+
+    def test_wrong_length_predictor(self):
+        with self.assertRaises(ValueError):
+            self._scores(regress_out_variable=self.depth[:10])
+
+    def test_fit_scaler_false(self):
+        scaler = TruncMinMaxScaler().fit(self.X[:, self.modules == 'A'])
+        with self.assertRaises(ValueError):
+            self._scores(
+                modules=['A'],
+                scaler=scaler,
+                fit_scaler=False,
+                regress_out_variable=self.depth
+            )
+
+    def test_submodules(self):
+        adata = self.adata.copy()
+        adata.var['gene_module'] = np.repeat([0, 1, 2], self.n_vars // 3)
+        adata.var['gene_submodule'] = np.tile([0, 1], self.n_vars // 2)
+        score_all_modules(adata)
+
+        scores = score_all_submodules(
+            adata,
+            regress_out_variable=adata.obs['depth']
+        ).obsm['gene_submodule_score']
+
+        self.assertEqual(scores.shape, (self.n_obs, 6))
+        for i in range(scores.shape[1]):
+            npt.assert_allclose(
+                np.corrcoef(scores[:, i], self.depth)[0, 1],
+                0,
+                atol=0.01
+            )

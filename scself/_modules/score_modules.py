@@ -71,6 +71,13 @@ def score_all_modules(
     
     if obs_mask is None:
         obs_mask = slice(None)
+
+    if regress_out_variable is not None:
+        regress_out_variable = _check_regress_out_variable(
+            regress_out_variable,
+            adata.shape[0],
+            fit_scaler
+        )
     
     adata.obsm[_outkey] = np.full(
         (adata.shape[0], len(modules)),
@@ -95,15 +102,12 @@ def score_all_modules(
         )
 
         if regress_out_variable is not None:
-            _scores = regress_out_to_residuals(
+            _scores = _regress_and_rescale(
                 regress_out_variable[obs_mask],
-                _scores
+                _scores,
+                scaler,
+                **kwargs
             )
-
-            if fit_scaler:
-                _scores = scaler.fit_transform(_scores)
-            else:
-                _scores = scaler.transform(_scores)
 
         adata.obsm[_outkey][obs_mask, i] = _scores.ravel()
     
@@ -196,6 +200,13 @@ def score_all_submodules(
     
     if obs_mask is None:
         obs_mask = slice(None)
+
+    if regress_out_variable is not None:
+        regress_out_variable = _check_regress_out_variable(
+            regress_out_variable,
+            adata.shape[0],
+            fit_scaler
+        )
     
     adata.obsm[_outkey] = np.full(
         (adata.shape[0], len(submodules)),
@@ -223,15 +234,12 @@ def score_all_submodules(
         )
 
         if regress_out_variable is not None:
-            _scores = regress_out_to_residuals(
+            _scores = _regress_and_rescale(
                 regress_out_variable[obs_mask],
-                _scores
+                _scores,
+                scaler,
+                **kwargs
             )
-
-            if fit_scaler:
-                _scores = scaler.fit_transform(_scores)
-            else:
-                _scores = scaler.transform(_scores)
 
         adata.obsm[_outkey][obs_mask, i] = _scores.ravel()
     
@@ -325,15 +333,93 @@ def regress_out_to_residuals(
     predictor,
     scores
 ):
-    
-    predictor = predictor.ravel()
-    scores = scores.ravel()
+    """
+    Regress scores on a single predictor with OLS and return the
+    residuals. Observations where either the predictor or the score
+    is not finite are excluded from the fit and get NaN residuals.
+
+    :param predictor: Predictor variable (n_obs, )
+    :type predictor: np.ndarray
+    :param scores: Response variable (n_obs, )
+    :type scores: np.ndarray
+    :return: Residuals (n_obs, 1)
+    :rtype: np.ndarray
+    """
+
+    predictor = np.asarray(predictor, dtype=float).ravel()
+    scores = np.asarray(scores, dtype=float).ravel()
+
+    if predictor.shape != scores.shape:
+        raise ValueError(
+            f"Predictor has {predictor.shape[0]} values but "
+            f"scores has {scores.shape[0]} values"
+        )
+
+    _finite = np.isfinite(predictor) & np.isfinite(scores)
+    _resids = np.full(scores.shape, np.nan)
+
+    # Nothing to regress against (e.g. an empty module)
+    if np.sum(_finite) < 2:
+        return _resids.reshape(-1, 1)
 
     _regress = linregress(
+        predictor[_finite],
+        scores[_finite]
+    )
+    _yhat = predictor[_finite] * _regress.slope + _regress.intercept
+    _resids[_finite] = scores[_finite] - _yhat
+
+    return _resids.reshape(-1, 1)
+
+
+def _check_regress_out_variable(
+    regress_out_variable,
+    n_obs,
+    fit_scaler
+):
+
+    if not fit_scaler:
+        raise ValueError(
+            "regress_out_variable requires fit_scaler=True; "
+            "residuals are rescaled by fitting the scaler to them, "
+            "and a scaler pre-fit to gene expression cannot be applied"
+        )
+
+    # Cast to an array so that pandas objects are masked positionally
+    regress_out_variable = np.asarray(
+        regress_out_variable,
+        dtype=float
+    ).ravel()
+
+    if regress_out_variable.shape[0] != n_obs:
+        raise ValueError(
+            f"regress_out_variable has {regress_out_variable.shape[0]} "
+            f"values; expected {n_obs} (one per observation)"
+        )
+
+    return regress_out_variable
+
+
+def _regress_and_rescale(
+    predictor,
+    scores,
+    scaler,
+    **kwargs
+):
+
+    _resids = regress_out_to_residuals(
         predictor,
         scores
     )
-    _yhat = predictor * _regress.slope + _regress.intercept
-    _resids = scores - _yhat
 
-    return _resids.reshape(-1, 1)
+    if scaler is None:
+        return _resids
+
+    # Allow for uninstantiated scalers to
+    # be passed in
+    try:
+        scaler = scaler(**kwargs)
+    except TypeError:
+        pass
+
+    return scaler.fit_transform(_resids)

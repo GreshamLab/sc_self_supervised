@@ -73,10 +73,13 @@ def mcv_mean_error_sparse(
         If False, calculate mean absolute error (MAE). Defaults to False.
     :type squared: bool, optional
     :param metric_kwargs: Additional keyword arguments (currently unused, for compatibility)
-    :raises ValueError: If axis is not 0, 1, or None
+    :raises ValueError: If x is not CSR or axis is not 0, 1, or None
     :return: Mean error over specified axis (array) or overall mean (scalar)
     :rtype: np.ndarray or float
     """
+
+    if not is_csr(x):
+        raise ValueError("mcv_mean_error_sparse requires a sparse csr_array")
 
     # Select appropriate computation function based on aggregation axis
     if axis == 1:
@@ -123,16 +126,37 @@ def sparse_sum(sparse_array, axis=None, squared=False, dtype=None):
         - 1: Sum along columns (returns array of row sums)
         Defaults to None.
     :type axis: int or None, optional
-    :param squared: If True, sum squared values. Currently unused but kept
-        for API compatibility. Defaults to False.
+    :param squared: If True, sum squared values. Defaults to False.
     :type squared: bool, optional
-    :raises ValueError: If input is not a sparse array or format is not CSR/CSC
+    :param dtype: Accumulation and output dtype. Use a wider dtype than the
+        data (e.g. int32 for int8 data) to avoid overflow. Defaults to the
+        data dtype, except for axis=None with squared=True, which defaults
+        to int64 for integer data and float64 otherwise.
+    :type dtype: np.dtype or None, optional
+    :raises ValueError: If input is not a sparse array, format is not CSR/CSC,
+        or axis is not None, 0, or 1
     :return: Sum of elements (scalar if axis=None, array otherwise)
     :rtype: float or np.ndarray
     """
 
     if not sps.issparse(sparse_array):
         raise ValueError("sparse_sum requires a sparse array")
+
+    if axis is None and squared:
+        # Sum of squares; einsum casts to the accumulator dtype in small
+        # buffered chunks, so the data array is never copied
+        if dtype is None:
+            if np.issubdtype(sparse_array.data.dtype, np.integer):
+                dtype = np.int64
+            else:
+                dtype = np.float64
+
+        return np.einsum(
+            'i,i->',
+            sparse_array.data,
+            sparse_array.data,
+            dtype=dtype
+        )
 
     # Resolve the output/accumulation dtype here instead of inside the
     # Numba kernels. Defaulting `dtype` within an njit function (via
@@ -142,10 +166,7 @@ def sparse_sum(sparse_array, axis=None, squared=False, dtype=None):
     if dtype is None:
         dtype = sparse_array.data.dtype
 
-    if axis is None and squared:
-        # Get sum of squares for a 1d array with np.inner
-        return np.inner(sparse_array.data, sparse_array.data)
-    elif axis is None:
+    if axis is None:
         # Sum all non-zero elements (most efficient for sparse)
         return np.sum(sparse_array.data)
 
@@ -193,6 +214,58 @@ def sparse_sum(sparse_array, axis=None, squared=False, dtype=None):
         else:
             raise ValueError
 
+    else:
+        raise ValueError(f"axis must be None, 0, or 1; {axis} provided")
+
+
+def count_nonzero(sparse_array, axis=None):
+    """
+    Count stored (non-zero) elements of a CSR or CSC sparse matrix.
+
+    Counts come directly from the sparse structure: np.diff on indptr for
+    the compressed axis, and np.bincount on indices for the other axis.
+    Explicitly stored zeros and duplicate entries are counted, so call
+    eliminate_zeros() / sum_duplicates() first if that matters.
+
+    :param sparse_array: Sparse matrix or array
+    :type sparse_array: scipy.sparse CSR or CSC matrix/array
+    :param axis: Axis along which to count:
+        - None: Total number of stored elements (returns int)
+        - 0 or -2: Count in each column (returns array of length n_cols)
+        - 1 or -1: Count in each row (returns array of length n_rows)
+        Defaults to None.
+    :type axis: int or None, optional
+    :raises ValueError: If input is not CSR/CSC or axis is invalid
+    :return: Count of stored elements
+    :rtype: int or np.ndarray
+    """
+
+    csr = is_csr(sparse_array)
+
+    if not (csr or is_csc(sparse_array)):
+        raise ValueError(
+            "count_nonzero requires a sparse csr or csc matrix/array"
+        )
+
+    if axis is None:
+        return int(sparse_array.indptr[-1])
+
+    if axis not in (0, 1, -1, -2):
+        raise ValueError(
+            f"axis must be None, 0, 1, -1, or -2; {axis} provided"
+        )
+
+    axis = axis % 2
+
+    # CSR compresses rows (axis=1 counts); CSC compresses columns (axis=0)
+    if (axis == 1) == csr:
+        return np.diff(sparse_array.indptr)
+    else:
+        return _csr_column_nnz(
+            sparse_array.indices[:sparse_array.indptr[-1]],
+            sparse_array.shape[1 - axis]
+        )
+
 
 def sparse_normalize_columns(sparse_array, column_norm_vec):
     """
@@ -207,17 +280,23 @@ def sparse_normalize_columns(sparse_array, column_norm_vec):
     :param column_norm_vec: Normalization factor for each column. Must have
         length equal to number of columns.
     :type column_norm_vec: np.ndarray
-    :raises ValueError: If sparse_array is not in CSR format
+    :raises ValueError: If sparse_array is not in CSR format, or has an
+        integer dtype other than int32 or int64
     """
 
     if not is_csr(sparse_array):
-        raise ValueError("sparse_sum requires a sparse csr_array")
+        raise ValueError("sparse_normalize_columns requires a sparse csr_array")
 
     # Convert integer data to float for normalization
     if sparse_array.data.dtype == np.int32:
         dtype = np.float32
     elif sparse_array.data.dtype == np.int64:
         dtype = np.float64
+    elif np.issubdtype(sparse_array.data.dtype, np.integer):
+        raise ValueError(
+            "Integer data must be int32 or int64; "
+            f"{sparse_array.data.dtype} provided"
+        )
     else:
         dtype = None
 
@@ -256,7 +335,8 @@ def sparse_normalize_total(
     :param size_factor: Pre-computed size factors for each row. If None, computed
         as row_counts / target_sum. Defaults to None.
     :type size_factor: np.ndarray or None, optional
-    :raises ValueError: If sparse_array is not in CSR or CSC format
+    :raises ValueError: If sparse_array is not in CSR or CSC format, or has
+        an integer dtype other than int32 or int64
     """
 
     if not (
@@ -266,6 +346,15 @@ def sparse_normalize_total(
         raise ValueError(
             "sparse_normalize_total requires a sparse "
             "csr_array or csc_array"
+        )
+
+    if (
+        np.issubdtype(sparse_array.data.dtype, np.integer) and
+        sparse_array.data.dtype not in (np.int32, np.int64)
+    ):
+        raise ValueError(
+            "Integer data must be int32 or int64; "
+            f"{sparse_array.data.dtype} provided"
         )
 
     # Convert to float for normalization
@@ -320,7 +409,13 @@ def sparse_csr_extract_columns(
     :return: Either a CSC matrix (if fake_csc_matrix=True) or tuple of
         (reorganized data array, column index pointer array)
     :rtype: scipy.sparse.csc_matrix or tuple(np.ndarray, np.ndarray)
+    :raises ValueError: If sparse_array is not in CSR format
     """
+
+    if not is_csr(sparse_array):
+        raise ValueError(
+            "sparse_csr_extract_columns requires a sparse csr_array"
+        )
 
     # Compute CSC-style column pointers from CSR indices
     col_indptr = _csr_to_csc_indptr(

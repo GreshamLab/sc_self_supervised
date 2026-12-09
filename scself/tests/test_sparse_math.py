@@ -13,6 +13,7 @@ from scself.sparse.math import (
     is_csc,
     mcv_mean_error_sparse,
     sparse_sum,
+    count_nonzero,
     sparse_normalize_columns,
     sparse_normalize_total,
     sparse_csr_extract_columns,
@@ -323,6 +324,57 @@ class TestSparseSumInt8(TestSparseSum):
 
     cast = np.dtype('int8')
     catch = np.dtype('int32')
+
+
+class TestCountNonzero(unittest.TestCase):
+
+    def setUp(self):
+        rng = np.random.default_rng(100)
+        self.data = rng.random((20, 7))
+        self.data[self.data < 0.6] = 0
+        self.data[3, :] = 0  # empty row
+        self.data[:, 4] = 0  # empty column
+        return super().setUp()
+
+    def _check(self, sparse_type):
+        X = sparse_type(self.data)
+
+        self.assertEqual(count_nonzero(X), np.count_nonzero(self.data))
+
+        for axis in (0, 1, -1, -2):
+            with self.subTest(axis=axis):
+                result = count_nonzero(X, axis=axis)
+                expected = np.count_nonzero(self.data, axis=axis)
+                npt.assert_array_equal(result, expected)
+                self.assertEqual(result.shape, expected.shape)
+
+    def test_csr_matrix(self):
+        self._check(sps.csr_matrix)
+
+    def test_csr_array(self):
+        self._check(sps.csr_array)
+
+    def test_csc_matrix(self):
+        self._check(sps.csc_matrix)
+
+    def test_csc_array(self):
+        self._check(sps.csc_array)
+
+    def test_empty(self):
+        X = sps.csr_array((4, 3))
+        self.assertEqual(count_nonzero(X), 0)
+        npt.assert_array_equal(count_nonzero(X, axis=0), np.zeros(3))
+        npt.assert_array_equal(count_nonzero(X, axis=1), np.zeros(4))
+
+    def test_bad_axis(self):
+        with self.assertRaises(ValueError):
+            count_nonzero(sps.csr_array(self.data), axis=2)
+
+    def test_bad_format(self):
+        with self.assertRaises(ValueError):
+            count_nonzero(sps.coo_array(self.data))
+        with self.assertRaises(ValueError):
+            count_nonzero(self.data)
 
 
 class TestSparseNormalizeColumns(unittest.TestCase):
